@@ -123,7 +123,7 @@ mod tests {
         std::fs::write(root.join("source"), "visible")?;
         assert!(sandbox(&root, &root, true, &root).is_err());
         for writable in [false, true] {
-            let status = sandbox(&root, &scratch, writable, &root)?
+            let output = sandbox(&root, &scratch, writable, &root)?
                 .env_clear()
                 .current_dir(&root)
                 .args(["/bin/sh", "-c"])
@@ -139,8 +139,14 @@ mod tests {
                 )
                 .arg("test")
                 .arg(&scratch)
-                .status()?;
-            assert_eq!(status.code(), Some(if writable { 10 } else { 11 }));
+                .output()?;
+            assert_eq!(
+                output.status.code(),
+                Some(if writable { 10 } else { 11 }),
+                "writable={writable} status={:?} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Ok(())
     }
