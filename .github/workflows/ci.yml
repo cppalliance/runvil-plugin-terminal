@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTDOCFLAGS: -D warnings
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux sandbox and shells
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap zsh
+
+      - name: Check formatting and lint both Plugin builds
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Build documentation and test examples
+        run: |
+          cargo doc --locked --no-deps --all-features
+          cargo test --locked --all-features --doc
+      - name: Test the linked Plugin and build the native helper
+        run: |
+          cargo test --locked --no-default-features --lib --bins
+          cargo build --locked --all-features
+
+      - name: Test Bubblewrap or Seatbelt with Bash and Zsh
+        if: runner.os != 'Windows'
+        run: |
+          RUNVIL_TERMINAL_SHELL=bash cargo test --locked --all-features --all-targets -- --include-ignored
+          RUNVIL_TERMINAL_SHELL=zsh cargo test --locked --all-features --test it
+
+      - name: Check Windows isolation availability
+        if: runner.os == 'Windows'
+        id: mxc
+        shell: pwsh
+        run: |
+          $helper = (Resolve-Path target/debug/terminal-sandbox.exe).Path
+          $scratch = [IO.Directory]::CreateTempSubdirectory().FullName
+          $report = Join-Path $env:RUNNER_TEMP "mxc-$env:GITHUB_RUN_ID.txt"
+          Set-Location examples
+          & $helper $report $PWD.Path $scratch read $env:ComSpec /d /c 'exit 0'
+          if ($LASTEXITCODE -eq 0) {
+            "available=true" >> $env:GITHUB_OUTPUT
+          } elseif ($LASTEXITCODE -eq 125 -and (Get-Content $report -Raw) -eq 'terminal requires native Windows PSEC with denied-path support') {
+            Write-Output '::warning::Windows runner lacks native PSEC. Verified launch refusal; live MXC tests require a supported machine.'
+            "available=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          } else {
+            throw "Unexpected MXC probe failure: $LASTEXITCODE"
+          }
+      - name: Test PowerShell 7 and Windows PowerShell 5.1 under MXC
+        if: steps.mxc.outputs.available == 'true'
+        run: |
+          RUNVIL_TERMINAL_SHELL=pwsh cargo test --locked --all-features --all-targets -- --include-ignored
+          RUNVIL_TERMINAL_SHELL=powershell cargo test --locked --all-features --test it
+      - name: Test Windows shell identification and consent without launching commands
+        if: steps.mxc.outputs.available == 'false'
+        run: |
+          cargo test --locked --all-features --lib --bins
+          cargo test --locked --all-features --test it -- shell_identity_is_visible refusal_precedes
+
+  ci-green:
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every platform job to pass
+        run: test "${{ needs.verify.result }}" = success
