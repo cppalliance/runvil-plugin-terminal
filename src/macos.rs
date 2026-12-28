@@ -83,7 +83,8 @@ fn profile(writable: bool) -> String {
 (define scratch (param "SCRATCH"))
 (allow process-exec process-fork sysctl-read)
 (allow signal process-info* (target same-sandbox))
-(allow file-read-metadata)
+(allow file-read-metadata file-test-existence)
+(allow file-read* (literal "/"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-read* file-map-executable
     (subpath "/bin") (subpath "/sbin") (subpath "/System/Library")
