@@ -6,7 +6,14 @@ use std::path::Path;
 #[path = "../windows.rs"]
 mod platform;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "../linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "../macos.rs"]
+mod platform;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     use std::path::Path;
 
