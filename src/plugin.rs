@@ -11,6 +11,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::api::{self, Exec};
 use crate::session::Session;
+use crate::sessions::Sessions;
 use crate::shell::{Identity, Shell};
 use crate::workspace;
 
@@ -68,6 +69,7 @@ impl Plugin for Terminal {
         match (name, tool) {
             (PACK, "exec") => include_str!("../docs/tools/exec.md"),
             (PACK, "shell") => include_str!("../docs/tools/shell.md"),
+            (PACK, "write_stdin") => include_str!("../docs/tools/write_stdin.md"),
             _ => "",
         }
     }
@@ -80,6 +82,7 @@ impl Plugin for Terminal {
             runtime: self.runtime.clone(),
             identity: Arc::default(),
             shell: Arc::default(),
+            sessions: Sessions::default(),
         }))
     }
 }
@@ -88,9 +91,10 @@ struct Terminals {
     runtime: Handle,
     identity: Arc<OnceLock<Identity>>,
     shell: Arc<OnceLock<Shell>>,
+    sessions: Sessions,
 }
 
-fn backend(message: impl Into<String>) -> ToolError {
+pub(crate) fn backend(message: impl Into<String>) -> ToolError {
     ToolError::new(ToolErrorKind::Backend, message)
 }
 
@@ -174,9 +178,11 @@ impl Terminals {
             {
                 Ok(ToolOutput::trusted(json!(shell.identity).to_string()))
             }
+            "write_stdin" => self.sessions.follow(call).await,
             "exec" => {
                 let args = Exec::parse(call.arguments(), shell)?;
                 let grant = workspace::scope(call.resources()).map_err(backend)?;
+                let permit = self.sessions.reserve()?;
                 call.request_permission(|| {
                     PermissionRequest::new("terminal.run", grant.root.display().to_string())
                         .detail(
@@ -186,18 +192,17 @@ impl Terminals {
                         .detail("Directory", args.workdir.as_deref().unwrap_or("/"))
                         .detail("Write workspace", grant.writable.to_string())
                         .detail("Load profiles", args.login.to_string())
+                        .detail("Interactive terminal", args.tty.to_string())
                         .detail("Command", &args.cmd)
                 })
                 .await?;
                 let workspace = workspace::prepare(&self.runtime, &grant, args.workdir.as_deref())
                     .await
                     .map_err(backend)?;
-                let mut session = Session::start(&self.runtime, workspace, shell, &args);
-                let result = session
-                    .wait(call, args.max_output_tokens)
+                let session = Session::start(&self.runtime, workspace, shell, &args);
+                self.sessions
+                    .launch(call, &args, grant, permit, session)
                     .await
-                    .map_err(backend)?;
-                Ok(ToolOutput::untrusted(result.to_string()))
             }
             _ => Err(api::invalid(
                 "Unknown terminal operation or invalid caller.",

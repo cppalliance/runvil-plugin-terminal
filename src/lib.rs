@@ -13,6 +13,7 @@
 mod api;
 mod plugin;
 mod session;
+mod sessions;
 mod shell;
 mod workspace;
 

@@ -1,6 +1,6 @@
 # Runvil terminal
 
-Run a native command from Lua or offer `exec_command` to a model. The Plugin requires Runvil Plugin API 0.16. It ships as a shared library and a separate `terminal-sandbox` helper. Build with stable Rust 1.90 or newer. The `dll` feature exports the entry point by default. Disable it when linking `plugin_terminal::Terminal` into a Host.
+Run a native command from Lua or offer `exec_command` and `write_stdin` to a model. The Plugin requires Runvil Plugin API 0.16. It ships as a shared library and a separate `terminal-sandbox` helper. Build with stable Rust 1.90 or newer. The `dll` feature exports the entry point by default. Disable it when linking `plugin_terminal::Terminal` into a Host.
 
 ## Windows
 
@@ -25,10 +25,14 @@ A trusted Host can supply a call resource named `runvil/terminal` with an absolu
 
 The sandbox protects top-level `.git`, `.agents`, `.codex` and `.aws` paths. The shell gets system tools, private home and temporary space, and restricted networking. User-installed toolchains and user credentials may be unavailable. Only run commands in workspaces appropriate for the selected access.
 
-Each reviewed command uses `terminal.run`. Disabling review skips the prompt but keeps the sandbox. See [Pack help](docs/plugin-terminal.md) for the Lua interface and [examples](examples/) for runnable prompts.
+Each command and each nonempty terminal input uses `terminal.run` for review. Polling only collects output. Disabling review skips the prompt but keeps the sandbox. See [Pack help](docs/plugin-terminal.md) for the Lua interface and [examples](examples/) for runnable prompts.
+
+Sessions belong to one run and retain their launch workspace. The Plugin checks the native grant on each follow-up. Close the run to stop processes that retain the original grant. Dropping a pending review cancels that request; dropping a live wait ends the session. Command output can include terminal control sequences and PowerShell drive initialization warnings. Treat the output as data, and check the exit code separately.
 
 ## Verification
 
 Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features` and `cargo test --locked --doc`. On a supported machine also run `cargo test --locked --bin terminal-sandbox -- --include-ignored` for native enforcement checks.
+
+After testing, run `cargo build --locked` and `python tests/smoke.py <runvil-executable> target/debug` to exercise the published help, including PTY interaction and offline replay with the launcher unavailable.
 
 License: Boost Software License 1.0.

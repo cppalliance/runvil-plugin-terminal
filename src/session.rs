@@ -2,16 +2,17 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use runvil_plugin_sdk::ToolCall;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::api::Exec;
 use crate::shell::Shell;
@@ -110,9 +111,12 @@ fn environment(workspace: &Workspace) -> Vec<(&'static str, OsString)> {
 
 pub(crate) struct Session {
     output: Output,
-    updates: tokio::sync::mpsc::Receiver<String>,
+    updates: mpsc::Receiver<String>,
     status: watch::Receiver<Option<Result<i32, String>>>,
+    input: Option<mpsc::Sender<WriteRequest>>,
 }
+
+type WriteRequest = (String, oneshot::Sender<std::io::Result<()>>);
 
 impl Session {
     pub(crate) fn start(
@@ -125,6 +129,8 @@ impl Session {
         let capture = Arc::clone(&output);
         let (sender, updates) = tokio::sync::mpsc::channel(8);
         let (done, status) = watch::channel(None);
+        let (input, stdin) = mpsc::channel(1);
+        let tty = args.tty;
         let mut command = vec![shell.path.clone().into_os_string()];
         command.extend(
             shell
@@ -133,7 +139,14 @@ impl Session {
                 .map(OsString::from),
         );
         runtime.spawn_blocking(move || {
-            let result = supervise(&workspace, command, &capture, &sender, &done);
+            let result = supervise(
+                &workspace,
+                command,
+                tty.then_some(stdin),
+                &capture,
+                &sender,
+                &done,
+            );
             drop(workspace);
             done.send_replace(Some(result));
         });
@@ -141,62 +154,165 @@ impl Session {
             output,
             updates,
             status,
+            input: tty.then_some(input),
         }
+    }
+
+    pub(crate) fn interactive(&self) -> bool {
+        self.input.is_some() && self.status.borrow().is_none()
+    }
+
+    pub(crate) async fn write(&self, chars: String) -> Result<(), String> {
+        let sender = self
+            .input
+            .as_ref()
+            .ok_or("Input requires tty=true at launch.")?;
+        let (tx, rx) = oneshot::channel();
+        sender
+            .send((chars, tx))
+            .await
+            .map_err(|_| "Terminal input closed.")?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| "Terminal input timed out. Input may be partial.")?
+            .map_err(|_| "Terminal stopped during input.")?
+            .map_err(|_| "Terminal write failed. Input may be partial.".into())
     }
 
     pub(crate) async fn wait(
         &mut self,
         call: ToolCall<'_>,
         tokens: Option<usize>,
+        yield_ms: Option<u64>,
+        id: u64,
     ) -> Result<Value, String> {
         let start = Instant::now();
+        let deadline = async {
+            match yield_ms {
+                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(deadline);
         loop {
             tokio::select! {
+                biased;
                 result = self.status.changed() => {
                     result.map_err(|_| "Terminal supervisor ended unexpectedly.")?;
                     break;
                 }
+                () = &mut deadline => break,
                 Some(text) = self.updates.recv() => call.emit(&text),
             }
         }
-        while let Ok(text) = self.updates.try_recv() {
+        for _ in 0..8 {
+            let Ok(text) = self.updates.try_recv() else {
+                break;
+            };
             call.emit(&text);
         }
-        let code = self
-            .status
-            .borrow()
-            .clone()
-            .ok_or("Missing command outcome.")??;
+        let code = self.status.borrow().clone().transpose()?;
         let mut result = self
             .output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take(tokens);
-        result["exit_code"] = code.into();
+        if let Some(code) = code {
+            result["exit_code"] = code.into();
+        } else {
+            result["session_id"] = id.into();
+        }
         result["wall_time_seconds"] = start.elapsed().as_secs_f64().into();
         Ok(result)
     }
 }
 
-fn supervise(
+struct Process {
+    child: Box<dyn Child + Send + Sync>,
+    readers: Vec<Box<dyn Read + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    master: Option<Box<dyn MasterPty + Send>>,
+}
+
+// ConPTY expects an Enter keystroke, even when a Lua prompt sends LF.
+#[cfg(windows)]
+fn console_input(text: &str, after_return: &mut bool) -> String {
+    let mut result = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !(c == '\n' && *after_return) {
+            result.push(match c {
+                '\n' => '\r',
+                '\u{8}' => '\u{7f}',
+                other => other,
+            });
+        }
+        *after_return = c == '\r';
+    }
+    result
+}
+
+fn spawn(
     workspace: &Workspace,
     command: Vec<OsString>,
-    output: &Output,
-    updates: &tokio::sync::mpsc::Sender<String>,
-    done: &watch::Sender<Option<Result<i32, String>>>,
-) -> Result<i32, String> {
-    let private = tempfile::tempdir().map_err(|_| "Cannot create launcher control directory.")?;
-    let error = private.path().join("error");
+    error: &Path,
+    tty: bool,
+) -> Result<Process, String> {
+    let mut args = vec![
+        error.as_os_str().to_owned(),
+        workspace.root.clone().into_os_string(),
+        workspace.scratch.clone().into_os_string(),
+        if workspace.writable { "write" } else { "read" }.into(),
+    ];
+    args.extend(command);
+    if tty {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize::default())
+            .map_err(|_| "Cannot open pseudo-terminal.")?;
+        let mut launch = CommandBuilder::new(helper()?);
+        launch.env_clear();
+        for (k, v) in environment(workspace) {
+            launch.env(k, v);
+        }
+        launch.cwd(&workspace.cwd);
+        launch.args(args);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|_| "Cannot read PTY.")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|_| "Cannot open PTY input.")?;
+        let child = pair
+            .slave
+            .spawn_command(launch)
+            .map_err(|_| "Cannot launch sandbox in PTY.")?;
+        #[cfg(windows)]
+        let (child, writer) = {
+            // portable-pty requests an inherited cursor. ConPTY blocks
+            // startup until the terminal reports a position, before it
+            // reads any application input. This headless PTY starts at 1,1.
+            let mut input = writer;
+            if input.write_all(b"\x1b[1;1R").is_err() {
+                let mut child = child;
+                terminate(&mut *child);
+                return Err("Cannot initialize ConPTY.".into());
+            }
+            (child, input)
+        };
+        return Ok(Process {
+            child,
+            readers: vec![reader],
+            writer: Some(writer),
+            master: Some(pair.master),
+        });
+    }
     let mut launch = Command::new(helper()?);
     launch
         .env_clear()
         .envs(environment(workspace))
         .current_dir(&workspace.cwd)
-        .arg(&error)
-        .arg(&workspace.root)
-        .arg(&workspace.scratch)
-        .arg(if workspace.writable { "write" } else { "read" })
-        .args(command)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -205,39 +321,112 @@ fn supervise(
         use std::os::windows::process::CommandExt;
         launch.creation_flags(0x0800_0000);
     }
-    if done.is_closed() {
-        return Err("Terminal cancelled before launch.".into());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        launch.process_group(0);
     }
     let mut child = launch
         .spawn()
         .map_err(|e| format!("Sandbox launcher: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .expect("stdout was configured as a pipe");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("stderr was configured as a pipe");
+    Ok(Process {
+        child: Box::new(child),
+        readers: vec![Box::new(stdout), Box::new(stderr)],
+        writer: None,
+        master: None,
+    })
+}
+
+fn terminate(child: &mut dyn Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .process_id()
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|p| *p > 1)
+    {
+        // SAFETY: both pipe and PTY launchers own a new process group. The
+        // unreaped child still reserves its PID until the wait below.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn supervise(
+    workspace: &Workspace,
+    command: Vec<OsString>,
+    stdin: Option<mpsc::Receiver<WriteRequest>>,
+    output: &Output,
+    updates: &mpsc::Sender<String>,
+    done: &watch::Sender<Option<Result<i32, String>>>,
+) -> Result<i32, String> {
+    let private = tempfile::tempdir().map_err(|_| "Cannot create launcher control directory.")?;
+    let error = private.path().join("error");
+    if done.is_closed() {
+        return Err("Terminal cancelled before launch.".into());
+    }
+    let Process {
+        mut child,
+        readers,
+        writer,
+        master,
+    } = spawn(workspace, command, &error, stdin.is_some())?;
     let status = std::thread::scope(|scope| {
-        let stdout = child
-            .stdout
-            .take()
-            .expect("stdout was configured as a pipe");
-        let stderr = child
-            .stderr
-            .take()
-            .expect("stderr was configured as a pipe");
-        scope.spawn(move || drain(stdout, output, updates));
-        scope.spawn(move || drain(stderr, output, updates));
-        loop {
+        for reader in readers {
+            scope.spawn(move || drain(reader, output, updates));
+        }
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let (Some(mut writer), Some(mut rx)) = (writer, stdin) {
+            let stopped = Arc::clone(&stopped);
+            scope.spawn(move || {
+                #[cfg(windows)]
+                let mut after_return = false;
+                while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    match rx.try_recv() {
+                        Ok((text, reply)) => {
+                            #[cfg(windows)]
+                            let text = console_input(&text, &mut after_return);
+                            let _ = reply.send(
+                                writer
+                                    .write_all(text.as_bytes())
+                                    .and_then(|()| writer.flush()),
+                            );
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    }
+                }
+            });
+        }
+        let outcome = loop {
             if done.is_closed() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Terminal cancelled.");
+                terminate(&mut *child);
+                break Err("Terminal cancelled.");
             }
             match child.try_wait() {
-                Ok(Some(status)) => return status.code().ok_or("Sandbox interrupted."),
+                Ok(Some(status)) => break Ok(status.exit_code().cast_signed()),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Could not confirm terminal exit.");
+                    terminate(&mut *child);
+                    break Err("Could not confirm terminal exit.");
                 }
             }
-        }
+        };
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        drop(master);
+        outcome
     })?;
     match std::fs::read_to_string(error) {
         Ok(reason) => Err(reason),
@@ -249,6 +438,14 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn submit_one_line_per_enter_across_writes() {
+        let mut state = false;
+        assert_eq!(console_input("one\n二\r", &mut state), "one\r二\r");
+        assert_eq!(console_input("\nthree\r\n", &mut state), "three\r");
+    }
 
     #[test]
     fn output_is_bounded_and_drained_once() {

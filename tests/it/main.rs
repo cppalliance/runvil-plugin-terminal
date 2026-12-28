@@ -43,6 +43,8 @@ fn shell_identity_is_visible_before_execution() {
     let rendered = pack.render("0.1", "{}", pack.tools()).unwrap();
     let exec = &rendered[0];
     assert_eq!(exec.wire_name(), Some("exec_command"));
+    assert_eq!(rendered[1].wire_name(), Some("write_stdin"));
+    assert_eq!(exec.output_schema(), rendered[1].output_schema());
     assert!(exec.description().contains(info["name"].as_str().unwrap()));
     assert!(
         exec.description()
@@ -158,4 +160,133 @@ fn command_reads_the_native_directory_and_reports_exit_and_progress() {
         "{data}"
     );
     assert!(trace.lock().unwrap().contains("native-data"));
+}
+
+#[test]
+fn interactive_input_is_reviewed_and_scoped_to_one_run() {
+    if !native_test() {
+        return;
+    }
+    let loaded = testing::load::<Terminal>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pack = loaded
+        .new_pack(PACK)
+        .unwrap()
+        .with_resources(read_only(&dir));
+    let cmd = if cfg!(windows) {
+        r#"$v = [Console]::ReadLine(); echo "received:$v"; exit 3"#
+    } else {
+        r#"read v; echo "received:$v"; exit 3"#
+    };
+    let start = json!({"cmd":cmd,"tty":true,"yield_time_ms":500});
+    let result = pack.call("exec", &start.to_string()).unwrap().unwrap();
+    let first: Value = serde_json::from_str(result.text()).unwrap();
+    let id = first["session_id"].as_u64().expect("waiting for input");
+    let poll = json!({"session_id":id, "yield_time_ms":250}).to_string();
+    let other = loaded
+        .new_pack(PACK)
+        .unwrap()
+        .with_resources(read_only(&dir));
+    assert!(other.call("write_stdin", &poll).unwrap().is_err());
+    let changed = tempfile::tempdir().unwrap();
+    let pack = pack.with_resources(read_only(&changed));
+    assert!(pack.call("write_stdin", &poll).unwrap().is_err());
+    let pack = pack.with_resources(read_only(&dir));
+    let attempt = |chars| json!({"session_id":id,"chars":chars,"yield_time_ms":4000}).to_string();
+    assert!(
+        pack.start("write_stdin", &attempt("unwanted\n"))
+            .with_approval(|_| Decision::Deny)
+            .run()
+            .unwrap()
+            .is_err()
+    );
+    let waiting = pack
+        .start("write_stdin", &poll)
+        .with_approval(|_| panic!("poll"))
+        .run()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(waiting.text()).unwrap()["session_id"],
+        id
+    );
+    let result = pack
+        .start("write_stdin", &attempt("wanted\n"))
+        .with_approval(|r| {
+            assert_eq!(r.action(), "terminal.run");
+            Decision::AllowOnce
+        })
+        .run()
+        .unwrap()
+        .unwrap();
+    let last: Value = serde_json::from_str(result.text()).unwrap();
+    assert_eq!(last["exit_code"], 3, "{first}, {last}");
+    assert!(
+        last["output"].as_str().unwrap().contains("received:wanted"),
+        "{last}"
+    );
+    assert!(pack.call("write_stdin", &poll).unwrap().is_err());
+}
+
+#[test]
+fn cancelling_a_poll_stops_the_wait_and_invalidates_the_handle() {
+    if !native_test() {
+        return;
+    }
+    let loaded = testing::load::<Terminal>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pack = loaded
+        .new_pack(PACK)
+        .unwrap()
+        .with_resources(read_only(&dir));
+    let cmd = if cfg!(windows) {
+        "Start-Sleep 45"
+    } else {
+        "sleep 45"
+    };
+    let args = json!({"cmd":cmd,"yield_time_ms":500}).to_string();
+    let result = pack.call("exec", &args).unwrap().unwrap();
+    let id = serde_json::from_str::<Value>(result.text()).unwrap()["session_id"]
+        .as_u64()
+        .unwrap();
+    let poll = json!({"session_id":id}).to_string();
+    let mut wait = pack.start("write_stdin", &poll);
+    assert!(wait.step().unwrap().is_none());
+    drop(wait);
+    assert!(pack.call("write_stdin", &poll).unwrap().is_err());
+    drop(pack);
+    drop(loaded);
+}
+
+#[test]
+fn pipe_session_yields_and_collects_the_final_output_once() {
+    if !native_test() {
+        return;
+    }
+    let loaded = testing::load::<Terminal>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pack = loaded
+        .new_pack(PACK)
+        .unwrap()
+        .with_resources(read_only(&dir));
+    let cmd = if cfg!(windows) {
+        "echo first; Start-Sleep 1; echo second; exit 9"
+    } else {
+        "echo first; sleep 1; echo second; exit 9"
+    };
+    let args = json!({"cmd":cmd, "yield_time_ms":250}).to_string();
+    let first = pack.call("exec", &args).unwrap().unwrap();
+    let first: Value = serde_json::from_str(first.text()).unwrap();
+    let id = first["session_id"].as_u64().unwrap();
+    let input = json!({"session_id":id, "chars":"no"}).to_string();
+    assert!(pack.call("write_stdin", &input).unwrap().is_err());
+    let poll = json!({"session_id":id}).to_string();
+    let last = pack.call("write_stdin", &poll).unwrap().unwrap();
+    let last: Value = serde_json::from_str(last.text()).unwrap();
+    assert_eq!(last["exit_code"], 9);
+    assert!(last.get("session_id").is_none());
+    let text = first["output"].as_str().unwrap().to_owned() + last["output"].as_str().unwrap();
+    assert_eq!(text.matches("first").count(), 1);
+    assert_eq!(text.matches("second").count(), 1);
+    assert!(pack.call("write_stdin", &poll).unwrap().is_err());
 }
