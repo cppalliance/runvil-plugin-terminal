@@ -16,12 +16,18 @@ concurrency:
 jobs:
   verify:
     name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-latest]
+        include:
+          - os: ubuntu-24.04
+            runner: [self-hosted, Linux, X64, runvil]
+          - os: windows-latest
+            runner: [self-hosted, Windows, X64, runvil]
+          - os: macos-latest
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -38,12 +44,16 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ runner.environment == 'github-hosted' }}
 
       - name: Install Linux sandbox and shells
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap zsh
+          if ! command -v bwrap >/dev/null 2>&1 || ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap zsh
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -101,7 +111,7 @@ jobs:
   ci-green:
     needs: verify
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     timeout-minutes: 5
     steps:
       - name: Require every platform job to pass
